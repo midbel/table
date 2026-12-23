@@ -50,6 +50,66 @@ func WithMaxColumnCount(column int) RendererOption {
 	}
 }
 
+func WithDefaultAlignment(align Alignment) RendererOption {
+	return func(r *Renderer) error {
+		switch align {
+		case AlignLeft:
+		case AlignRight:
+		case AlignCenter:
+		default:
+			return fmt.Errorf("invalid alignment value")
+		}
+		r.defaultAlign = align
+		return nil
+	}
+}
+
+func WithDefaultPadding(padding int) RendererOption {
+	return func(r *Renderer) error {
+		if padding < 0 {
+			return fmt.Errorf("padding can not be negative")
+		}
+		r.defaultPadding = padding
+		return nil
+	}
+}
+
+type ColumnOption func(*column) error
+
+func WithAlignment(align Alignment) ColumnOption {
+	return func(c *column) error {
+		switch align {
+		case AlignLeft:
+		case AlignRight:
+		case AlignCenter:
+		default:
+			return fmt.Errorf("invalid alignment value")
+		}
+		c.Align = align
+		return nil
+	}
+}
+
+func WithPadding(padding int) ColumnOption {
+	return func(c *column) error {
+		if padding < 0 {
+			return fmt.Errorf("padding can not be negative")
+		}
+		c.Padding = padding
+		return nil
+	}
+}
+
+func WithMaxWidth(size int) ColumnOption {
+	return func(c *column) error {
+		if size <= 0 {
+			return fmt.Errorf("size can not be negative or equal to 0")
+		}
+		c.MaxWidth = size
+		return nil
+	}
+}
+
 const noMaxColumn = -1
 
 type Renderer struct {
@@ -58,6 +118,9 @@ type Renderer struct {
 	separator      rune
 	columns        []column
 	maxColumnCount int
+
+	defaultPadding int
+	defaultAlign   Alignment
 }
 
 func Render(w io.Writer, tbl *Table) error {
@@ -79,9 +142,12 @@ func Render(w io.Writer, tbl *Table) error {
 }
 
 func New(options ...RendererOption) (*Renderer, error) {
-	r := new(Renderer)
-	r.separator = ' '
-	r.maxColumnCount = noMaxColumn
+	r := &Renderer{
+		separator: ' ',
+		maxColumnCount: noMaxColumn,
+		defaultAlign: AlignLeft,
+		defaultPadding: 1,
+	}
 	for _, o := range options {
 		if err := o(r); err != nil {
 			return nil, err
@@ -94,9 +160,25 @@ func New(options ...RendererOption) (*Renderer, error) {
 		r.columns = make([]column, len(r.headers))
 		for i := range r.headers {
 			r.columns[i].Width = len(r.headers[i])
+			r.columns[i].Padding = r.defaultPadding
+			r.columns[i].Align = r.defaultAlign
 		}
 	}
 	return r, nil
+}
+
+func (r *Renderer) SetColumn(index int, options ...ColumnOption) error {
+	if index < 0 || index >= len(r.columns) {
+		return fmt.Errorf("invalid column index")
+	}
+	for _, o := range options {
+		col := r.columns[index]
+		if err := o(&col); err != nil {
+			return err
+		}
+		r.columns[index] = col
+	}
+	return nil
 }
 
 func (r *Renderer) Append(row []string) error {
@@ -132,12 +214,49 @@ func (r *Renderer) Append(row []string) error {
 }
 
 func (r *Renderer) Render(w io.Writer) error {
-	for i := range r.columns {
-		if r.columns[i].Padding == 0 {
-			r.columns[i].Padding++
+	if len(r.rows) == 0 {
+		return nil
+	}
+	r.adjustColumns()
+
+	ws := bufio.NewWriter(w)
+	if err := r.writeHeaders(ws); err != nil {
+		return err
+	}
+	if err := r.writeRows(ws); err != nil {
+		return err
+	}
+	return ws.Flush()
+}
+
+func (r *Renderer) writeRows(ws *bufio.Writer) error {
+	for i, row := range r.rows {
+		if i > 0 {
+			_, err := ws.WriteRune('\n')
+			if err != nil {
+				return err
+			}
+		}
+		for i := range r.columns {
+			if i > 0 && r.separator != 0 {
+				_, err := ws.WriteRune(r.separator)
+				if err != nil {
+					return err
+				}
+			}
+			var str string
+			if i < len(row) {
+				str =  row[i]
+			}
+			if err := r.columns[i].Write(ws, str); err != nil {
+				return err
+			}
 		}
 	}
-	ws := bufio.NewWriter(w)
+	return nil	
+}
+
+func (r *Renderer) writeHeaders(ws *bufio.Writer) error {
 	for i := range r.headers {
 		if i > 0 && r.separator != 0 {
 			_, err := ws.WriteRune(r.separator)
@@ -154,52 +273,74 @@ func (r *Renderer) Render(w io.Writer) error {
 			return err
 		}
 	}
-	for i, row := range r.rows {
-		if i > 0 {
-			_, err := ws.WriteRune('\n')
-			if err != nil {
-				return err
-			}
+	return nil
+}
+
+func (r *Renderer) adjustColumns() {
+	for i := range r.columns {
+		if r.columns[i].Padding == 0 {
+			r.columns[i].Padding = r.defaultPadding
 		}
-		for i := range row {
-			if i > 0 && r.separator != 0 {
-				_, err := ws.WriteRune(r.separator)
-				if err != nil {
-					return err
-				}
-			}
-			if err := r.columns[i].Write(ws, row[i]); err != nil {
-				return err
-			}
+		if r.columns[i].Align == 0 {
+			r.columns[i].Align = r.defaultAlign
 		}
 	}
-	return ws.Flush()
 }
 
 type column struct {
 	Width    int
 	MaxWidth int
 	Padding  int
-	align    Alignment
+	Align    Alignment
+}
+
+func (c column) Size() int {
+	if c.MaxWidth == 0 {
+		return c.Width
+	}
+	return min(c.Width, c.MaxWidth)
 }
 
 func (c column) Write(ws io.Writer, str string) error {
-	pad := strings.Repeat(" ", c.Padding)
-	if _, err := io.WriteString(ws, pad); err != nil {
-		return err
+	if len(str) > c.Size() {
+		str = str[:c.Size()]
 	}
-	if _, err := io.WriteString(ws, str); err != nil {
-		return err
+	parts := make([]string, 0, 5)
+	if c.Padding > 0 {
+		parts = append(parts, strings.Repeat(" ", c.Padding))
 	}
-	if len(str) < c.Width {
-		rest := strings.Repeat(" ", c.Width-len(str))
-		_, err := io.WriteString(ws, rest)
-		if err != nil {
+	switch c.Align {
+	case AlignLeft:
+		parts = append(parts, str)
+		if len(str) < c.Size() {
+			rest := strings.Repeat(" ", c.Size()-len(str))
+			parts = append(parts, rest)
+		}
+	case AlignRight:
+		if len(str) < c.Size() {
+			rest := strings.Repeat(" ", c.Size()-len(str))
+			parts = append(parts, rest)
+		}
+		parts = append(parts, str)
+	case AlignCenter:
+		offset := (c.Size() - len(str)) / 2
+		parts = append(parts, strings.Repeat(" ", offset))
+		parts = append(parts, str)
+		rest := c.Size() - offset - len(str)
+		parts = append(parts, strings.Repeat(" ", rest))
+	default:
+		return fmt.Errorf("unsupported alignment given")
+	}
+	if c.Padding > 0 {
+		parts = append(parts, strings.Repeat(" ", c.Padding))
+	}
+	for _, p := range parts {
+		if len(p) == 0 {
+			continue
+		}
+		if _, err := io.WriteString(ws, p); err != nil {
 			return err
 		}
-	}
-	if _, err := io.WriteString(ws, pad); err != nil {
-		return err
 	}
 	return nil
 }
